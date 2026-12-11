@@ -1,0 +1,7 @@
+{
+  "uuid": "appgrid-menu-plus@local",
+  "name": "App Grid Menu Plus",
+  "description": "Adds KDE-style actions to the right-click menu for apps in the App Grid and Dash.",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "settings-schema": "org.gnome.shell.extensions.appgrid-menu-plus"
+}

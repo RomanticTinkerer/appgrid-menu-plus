@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.appgrid-menu-plus" path="/org/gnome/shell/extensions/appgrid-menu-plus/">
+    <key name="recent-files" type="b">
+      <default>true</default>
+      <summary>Show Recent Files submenu</summary>
+    </key>
+    <key name="launch-on-workspace" type="b">
+      <default>true</default>
+      <summary>Show Launch on Workspace submenu</summary>
+    </key>
+    <key name="launch-with-options" type="b">
+      <default>true</default>
+      <summary>Show Launch with Options item</summary>
+    </key>
+    <key name="run-in-terminal" type="b">
+      <default>true</default>
+      <summary>Show Run in Terminal item</summary>
+    </key>
+    <key name="windows-submenu" type="b">
+      <default>true</default>
+      <summary>Show Windows submenu</summary>
+    </key>
+    <key name="rename-icon" type="b">
+      <default>true</default>
+      <summary>Show Rename and Change Icon item</summary>
+    </key>
+    <key name="keyboard-shortcut" type="b">
+      <default>true</default>
+      <summary>Show Keyboard Shortcut item</summary>
+    </key>
+    <key name="hide-from-grid" type="b">
+      <default>true</default>
+      <summary>Show Hide from App Grid item</summary>
+    </key>
+    <key name="add-to-desktop" type="b">
+      <default>true</default>
+      <summary>Show Add to Desktop item</summary>
+    </key>
+    <key name="launch-at-login" type="b">
+      <default>true</default>
+      <summary>Show Launch at Login switch</summary>
+    </key>
+    <key name="move-to-folder" type="b">
+      <default>true</default>
+      <summary>Show Move to Folder submenu</summary>
+    </key>
+    <key name="edit-application" type="b">
+      <default>true</default>
+      <summary>Show Edit Application submenu</summary>
+    </key>
+    <key name="open-data-folder" type="b">
+      <default>true</default>
+      <summary>Show Open Data Folder item</summary>
+    </key>
+    <key name="clear-cache" type="b">
+      <default>true</default>
+      <summary>Show Clear Cache item</summary>
+    </key>
+    <key name="properties" type="b">
+      <default>true</default>
+      <summary>Show Properties item</summary>
+    </key>
+    <key name="uninstall" type="b">
+      <default>true</default>
+      <summary>Show Uninstall item</summary>
+    </key>
+    <key name="force-quit" type="b">
+      <default>true</default>
+      <summary>Show Force Quit item</summary>
+    </key>
+  </schema>
+</schemalist>
