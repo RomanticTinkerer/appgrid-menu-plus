@@ -1,3 +1,4 @@
+import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
 
@@ -9,12 +10,13 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Actions from './actions.js';
 import * as Dialogs from './dialogs.js';
 
-let _uninstallOpen = false;
+let _taskOpen = false;
 
 export default class AppGridMenuPlusExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._sections = new Set();
+        this._cleanups = new Set();
         this._injectionManager = new InjectionManager();
 
         const ext = this;
@@ -30,12 +32,60 @@ export default class AppGridMenuPlusExtension extends Extension {
         this._injectionManager?.clear();
         this._injectionManager = null;
 
+        for (const fn of [...(this._cleanups || [])])
+            fn();
+        this._cleanups?.clear();
+        this._cleanups = null;
+
         for (const section of [...this._sections])
             section.destroy();
         this._sections.clear();
-        _uninstallOpen = false;
+        _taskOpen = false;
 
         this._settings = null;
+    }
+
+    _restartWait(app) {
+        if (app.state === Shell.AppState.STOPPED)
+            return Promise.resolve(true);
+
+        return new Promise(resolve => {
+            let sigId = 0;
+            let timerId = 0;
+            let settled = false;
+
+            const finish = ok => {
+                if (settled)
+                    return;
+                settled = true;
+                if (sigId) {
+                    app.disconnect(sigId);
+                    sigId = 0;
+                }
+                if (timerId) {
+                    GLib.Source.remove(timerId);
+                    timerId = 0;
+                }
+                this._cleanups?.delete(cancel);
+                resolve(ok);
+            };
+            const cancel = () => finish(false);
+            this._cleanups?.add(cancel);
+
+            sigId = app.connect('notify::state', () => {
+                if (app.state === Shell.AppState.STOPPED)
+                    finish(true);
+            });
+            timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10_000, () => {
+                timerId = 0;
+                finish(false);
+                return GLib.SOURCE_REMOVE;
+            });
+
+            app.request_quit();
+            if (app.state === Shell.AppState.STOPPED)
+                finish(true);
+        });
     }
 
     _ensureSections(menu) {
@@ -162,6 +212,13 @@ export default class AppGridMenuPlusExtension extends Extension {
         if (this._settings.get_boolean('run-in-terminal')) {
             this._addAction(section, _('Run in Terminal'), _('Failed to run in terminal'), () => {
                 Actions.runInTerminal(app);
+                Main.overview.hide();
+            });
+        }
+
+        if (this._settings.get_boolean('show-logs')) {
+            this._addAction(section, _('Show Logs'), _('Failed to show logs'), () => {
+                Actions.showLogs(app);
                 Main.overview.hide();
             });
         }
@@ -318,6 +375,47 @@ export default class AppGridMenuPlusExtension extends Extension {
             customSub.menu.addMenuItem(autostartItem);
         }
 
+        if (this._settings.get_boolean('set-default-app')) {
+            const supported = Actions.getSupportedTypes(app);
+            if (supported.length > 0) {
+                this._addAction(customSub.menu, _('Set as Default App'), _('Failed to set default app'), async () => {
+                    const names = Actions.describeMimeTypes(supported, 5);
+                    const extra = supported.length > names.length
+                        ? ` (+${supported.length - names.length} more)`
+                        : '';
+                    const ok = await Dialogs.confirmDialog({
+                        title: _('Set as Default App'),
+                        description: `Make ${app.get_name()} the default app for ${supported.length} file ${supported.length === 1 ? 'type' : 'types'}?\n\n${names.join(', ')}${extra}`,
+                        okLabel: _('Set as Default'),
+                        destructive: false,
+                    });
+                    if (!ok)
+                        return;
+                    const count = Actions.setDefaultApp(app);
+                    Main.notify(app.get_name(), `${app.get_name()} now opens ${count} file ${count === 1 ? 'type' : 'types'}`);
+                });
+            }
+        }
+
+        if (this._settings.get_boolean('duplicate-launcher')) {
+            this._addAction(customSub.menu, _('Duplicate Launcher…'), _('Failed to duplicate launcher'), async () => {
+                const res = await Dialogs.promptDialog({
+                    title: _('Duplicate Launcher'),
+                    description: app.get_name(),
+                    fields: [
+                        {label: _('Name'), text: `${app.get_name()} (2)`},
+                        {label: _('Extra arguments'), hint: '--flag value'},
+                    ],
+                    okLabel: _('Create'),
+                });
+                if (!res)
+                    return;
+                const [name, extraArgs] = res;
+                const created = Actions.duplicateLauncher(app, name, extraArgs);
+                Main.notify(created.name, _('Launcher created'));
+            });
+        }
+
         if (customSub.menu.numMenuItems > 0)
             section.addMenuItem(customSub);
         else
@@ -442,17 +540,78 @@ export default class AppGridMenuPlusExtension extends Extension {
             });
         }
 
+        if (app.app_info && this._settings.get_boolean('check-updates')) {
+            const updateTarget = Actions.getUpdateTarget(app);
+            if (updateTarget) {
+                const appName = app.get_name() || app.get_id();
+                this._addAction(section, _('Check for Updates…'), _('Update check failed'), async () => {
+                    if (_taskOpen)
+                        return;
+                    _taskOpen = true;
+                    try {
+                        let plan = null;
+                        await Dialogs.taskDialog({
+                            title: _('Check for Updates'),
+                            checkingText: _('Checking for updates…'),
+                            busyText: _('Updating…'),
+                            okLabel: _('Update'),
+                            loadErrorText: _('Failed to check for updates.'),
+                            okResultText: _('Updated.'),
+                            failedResultText: _('Update failed.'),
+                            destructive: false,
+                            load: async () => {
+                                const res = await Actions.checkForUpdates(updateTarget);
+                                if (res.error)
+                                    return {error: res.error};
+                                if (res.upToDate) {
+                                    const msg = res.currentVersion
+                                        ? `${appName} is up to date (version ${res.currentVersion}).`
+                                        : `${appName} is up to date.`;
+                                    const notes = res.notes?.length ? `\n\n${res.notes.join('\n')}` : '';
+                                    return {done: true, message: `${msg}${notes}`};
+                                }
+                                plan = res;
+                                const header = res.kind === 'package'
+                                    ? `${res.packageName} ${res.currentVersion} → ${res.newVersion}`
+                                    : res.currentVersion
+                                        ? `Update available for ${appName} (${res.ref}, installed ${res.currentVersion})`
+                                        : `Update available for ${appName} (${res.ref})`;
+                                const notes = [...(res.notes || [])];
+                                if (app.state === Shell.AppState.RUNNING)
+                                    notes.push(`${appName} is running. Restart it after updating to use the new version.`);
+                                return {
+                                    description: notes.length > 0 ? `${header}\n\n${notes.join('\n')}` : header,
+                                    okLabel: _('Update'),
+                                    destructive: false,
+                                };
+                            },
+                            run: onProgress => Actions.updateApp(updateTarget, plan, onProgress),
+                        });
+                    } finally {
+                        _taskOpen = false;
+                    }
+                });
+            }
+        }
+
         if (app.app_info && this._settings.get_boolean('uninstall')) {
             const target = Actions.getUninstallTarget(app);
             const appName = app.get_name() || app.get_id();
             const uninstallItem = this._addAction(section, _(target.label), _('Uninstall failed'), async () => {
-                if (_uninstallOpen)
+                if (_taskOpen)
                     return;
-                _uninstallOpen = true;
+                _taskOpen = true;
                 try {
                     let plan = null;
-                    await Dialogs.uninstallDialog({
+                    await Dialogs.taskDialog({
                         title: _('Uninstall Application'),
+                        checkingText: _('Checking what will be removed…'),
+                        busyText: _('Removing…'),
+                        okLabel: _('Uninstall'),
+                        loadErrorText: _('Failed to check what will be removed.'),
+                        okResultText: _('Uninstalled.'),
+                        failedResultText: _('Uninstall failed.'),
+                        destructive: true,
                         load: async () => {
                             const res = await Actions.planRemoval(target);
                             if (res.error)
@@ -481,7 +640,7 @@ export default class AppGridMenuPlusExtension extends Extension {
                                 okLabel: res.kind === 'launcher' ? _('Remove') : _('Uninstall'),
                             };
                         },
-                        remove: async onProgress => {
+                        run: async onProgress => {
                             const res = await Actions.removeApp(target, plan, onProgress);
                             if (res.ok && plan?.kind !== 'uninstaller')
                                 Actions.cleanupAfterUninstall(app);
@@ -489,12 +648,27 @@ export default class AppGridMenuPlusExtension extends Extension {
                         },
                     });
                 } finally {
-                    _uninstallOpen = false;
+                    _taskOpen = false;
                 }
             });
             uninstallItem.setSensitive(
                 target.kind !== 'protected' && target.kind !== 'unknown'
             );
+        }
+
+        if (this._settings.get_boolean('restart-app') && app.state === Shell.AppState.RUNNING) {
+            this._addAction(section, _('Restart'), _('Restart failed'), async () => {
+                const appName = app.get_name() || app.get_id();
+                const closed = await this._restartWait(app);
+                if (!this._settings)
+                    return;
+                if (closed) {
+                    app.activate();
+                    Main.overview.hide();
+                } else {
+                    Main.notify(appName, `${appName} didn't close. Save your work and try again, or use Force Quit.`);
+                }
+            });
         }
 
         if (this._settings.get_boolean('force-quit') && app.state === Shell.AppState.RUNNING) {

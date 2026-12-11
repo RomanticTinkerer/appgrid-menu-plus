@@ -356,18 +356,39 @@ export function shortcutDialog({title, description, current = null}) {
 }
 
 /**
- * Stateful uninstall dialog: checking -> confirm/error -> removing -> result.
+ * Stateful task dialog: checking -> confirm/error/done -> running -> result.
  *
  * @param {object} params
  * @param {string} params.title
- * @param {() => Promise<{description?: string, warning?: string, error?: string, okLabel?: string}>} params.load
- * @param {(onProgress: (fraction: number|null, text: string) => void) => Promise<{ok: boolean, cancelled?: boolean, message?: string}>} params.remove
+ * @param {() => Promise<{description?: string, warning?: string, error?: string, done?: boolean, message?: string, okLabel?: string, destructive?: boolean}>} params.load
+ * @param {(onProgress: (fraction: number|null, text: string) => void) => Promise<{ok: boolean, cancelled?: boolean, message?: string}>} [params.run]
+ * @param {(onProgress: (fraction: number|null, text: string) => void) => Promise<{ok: boolean, cancelled?: boolean, message?: string}>} [params.remove]
+ * @param {string} [params.checkingText]
+ * @param {string} [params.busyText]
+ * @param {string} [params.okLabel]
+ * @param {string} [params.loadErrorText]
+ * @param {string} [params.okResultText]
+ * @param {string} [params.failedResultText]
+ * @param {boolean} [params.destructive]
  * @returns {Promise<void>}
  */
-export function uninstallDialog({title, load, remove}) {
+export function taskDialog({
+    title,
+    load,
+    run,
+    remove,
+    checkingText = 'Checking…',
+    busyText = 'Working…',
+    okLabel = 'OK',
+    loadErrorText = 'Check failed.',
+    okResultText = 'Done.',
+    failedResultText = 'Failed.',
+    destructive = true,
+}) {
     return new Promise(resolve => {
         const dialog = _newDialog();
         const {settle, open} = _dialogPromise(dialog, resolve, undefined);
+        const execute = run || remove;
 
         let alive = true;
         dialog.connect('destroy', () => {
@@ -442,9 +463,9 @@ export function uninstallDialog({title, load, remove}) {
 
         let plan = null;
 
-        const startRemove = async () => {
+        const startTask = async () => {
             setButtons([]);
-            showSpinner('Removing…');
+            showSpinner(busyText);
 
             const onProgress = (fraction, text) => {
                 if (!alive)
@@ -452,12 +473,12 @@ export function uninstallDialog({title, load, remove}) {
                 const pct = typeof fraction === 'number' && Number.isFinite(fraction)
                     ? ` (${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%)`
                     : '';
-                statusLabel.text = `${text || 'Removing…'}${pct}`;
+                statusLabel.text = `${text || busyText}${pct}`;
             };
 
             let res;
             try {
-                res = await remove(onProgress);
+                res = await execute(onProgress);
             } catch (e) {
                 res = {ok: false, cancelled: false, message: e?.message || String(e)};
             }
@@ -471,8 +492,8 @@ export function uninstallDialog({title, load, remove}) {
             }
 
             showResult(res?.ok
-                ? (res.message || 'Uninstalled.')
-                : (res?.message || 'Uninstall failed.'));
+                ? (res.message || okResultText)
+                : (res?.message || failedResultText));
         };
 
         const showConfirm = () => {
@@ -487,11 +508,16 @@ export function uninstallDialog({title, load, remove}) {
             }
             setButtons([
                 {label: 'Cancel', action: close, key: Clutter.KEY_Escape},
-                {label: plan.okLabel || 'Uninstall', action: startRemove, default: true, destructive: true},
+                {
+                    label: plan.okLabel || okLabel,
+                    action: startTask,
+                    default: true,
+                    destructive: plan.destructive ?? destructive,
+                },
             ]);
         };
 
-        showSpinner('Checking what will be removed…');
+        showSpinner(checkingText);
         setButtons([{label: 'Cancel', action: close, key: Clutter.KEY_Escape}]);
         open();
 
@@ -504,7 +530,11 @@ export function uninstallDialog({title, load, remove}) {
                 if (!alive)
                     return;
                 if (!loaded || loaded.error) {
-                    showResult(loaded?.error || 'Failed to check what will be removed.');
+                    showResult(loaded?.error || loadErrorText);
+                    return;
+                }
+                if (loaded.done) {
+                    showResult(loaded.message || okResultText);
                     return;
                 }
                 plan = loaded;
