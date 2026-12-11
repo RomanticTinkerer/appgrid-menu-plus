@@ -827,6 +827,240 @@ try {
             cancelled: false,
             message: 'dpkg lock held',
         }, 'PackageKit ErrorCode details returned on failure');
+
+        // 11. Check for Updates & Update (package + flatpak + protected)
+        const protPkgTarget = actions.getUpdateTarget({
+            get_id: () => 'org.gnome.Nautilus.desktop',
+            get_name: () => 'Files',
+            app_info: sysApp.app_info,
+        });
+        assertEq(protPkgTarget.kind, 'package', 'getUpdateTarget includes protected system apps');
+        assertEq(actions.getUpdateTarget(appImageApp), null, 'getUpdateTarget hides plain local launchers');
+
+        // Package: RefreshCache fails (skipped with note), GetUpdates finds no update -> upToDate
+        pkCalls.length = 0;
+        mockPkTx = async (method, params) => {
+            pkCalls.push({ method, args: params.deep_unpack() });
+            if (method === 'SearchFiles') {
+                return {
+                    exit: 1,
+                    packages: [{ info: 1, packageId: 'gnome-calculator;1:51.0-1;amd64;installed', summary: '' }],
+                    errors: [],
+                };
+            }
+            if (method === 'RefreshCache')
+                return { exit: 2, packages: [], errors: [{ code: 48, details: 'Auth dismissed' }] };
+            if (method === 'GetUpdates')
+                return { exit: 1, packages: [], errors: [] };
+            return { exit: 1, packages: [], errors: [] };
+        };
+        const upToDateRes = await actions.checkForUpdates(sysTarget);
+        assertEq(upToDateRes.upToDate, true, 'package upToDate when GetUpdates has no match');
+        assertEq(upToDateRes.currentVersion, '1:51.0-1', 'package currentVersion parsed');
+        assert(upToDateRes.notes.some(n => n.includes('cached info')), 'RefreshCache failure recorded as note');
+        assertEq(pkCalls.map(c => c.method), ['SearchFiles', 'RefreshCache', 'GetUpdates'], 'checkForUpdates PK call sequence');
+        assertEq(pkCalls[1].args, [false], 'RefreshCache(false)');
+        assertEq(pkCalls[2].args, [0], 'GetUpdates(0)');
+
+        // Package: update available + SIMULATE extra packages + UpdatePackages(ONLY_TRUSTED) + verify version changed
+        pkCalls.length = 0;
+        let updatedCalc = false;
+        mockPkTx = async (method, params, opts) => {
+            const args = params.deep_unpack();
+            pkCalls.push({ method, args });
+            if (method === 'SearchFiles') {
+                return {
+                    exit: 1,
+                    packages: [{
+                        info: 1,
+                        packageId: updatedCalc
+                            ? 'gnome-calculator;1:51.1-1;amd64;installed'
+                            : 'gnome-calculator;1:51.0-1;amd64;installed',
+                        summary: '',
+                    }],
+                    errors: [],
+                };
+            }
+            if (method === 'RefreshCache')
+                return { exit: 1, packages: [], errors: [] };
+            if (method === 'GetUpdates') {
+                return {
+                    exit: 1,
+                    packages: [{ info: 5, packageId: 'gnome-calculator;1:51.1-1;amd64;pika', summary: 'Calculator' }],
+                    errors: [],
+                };
+            }
+            if (method === 'UpdatePackages') {
+                if (args[0] === 4) {
+                    return {
+                        exit: 1,
+                        packages: [
+                            { info: 11, packageId: 'gnome-calculator;1:51.1-1;amd64;pika', summary: '' },
+                            { info: 12, packageId: 'libcalc-common;2.0;amd64;pika', summary: '' },
+                        ],
+                        errors: [],
+                    };
+                }
+                opts?.onProgress?.(0.75, 'Updating packages…');
+                updatedCalc = true;
+                return { exit: 1, packages: [], errors: [] };
+            }
+            return { exit: 1, packages: [], errors: [] };
+        };
+        const pkgUpdatePlan = await actions.checkForUpdates(sysTarget);
+        assertEq(pkgUpdatePlan.upToDate, false, 'package update detected');
+        assertEq(pkgUpdatePlan.currentVersion, '1:51.0-1', 'old version');
+        assertEq(pkgUpdatePlan.newVersion, '1:51.1-1', 'new version');
+        assertEq(pkgUpdatePlan.extraPackages, ['libcalc-common 2.0'], 'simulate extra packages listed');
+        assert(pkgUpdatePlan.notes.some(n => n.includes('libcalc-common 2.0')), 'extra packages in notes');
+
+        const updProg = [];
+        const pkgUpdateRes = await actions.updateApp(sysTarget, pkgUpdatePlan, (f, t) => updProg.push([f, t]));
+        assertEq(pkgUpdateRes.ok, true, 'package updateApp succeeds');
+        assert(pkgUpdateRes.message.includes('1:51.1-1'), 'verified new version in message');
+        const realUpdCall = pkCalls.find(c => c.method === 'UpdatePackages' && c.args[0] === 2);
+        assert(Boolean(realUpdCall), 'UpdatePackages called with ONLY_TRUSTED (1<<1 = 2)');
+        assertEq(realUpdCall.args[1], ['gnome-calculator;1:51.1-1;amd64;pika'], 'UpdatePackages passed newId');
+        assert(updProg.some(([f]) => f === 0.75), 'update progress forwarded');
+
+        // Package: polkit cancelled -> cancelled: true
+        mockPkTx = async () => ({ exit: 2, packages: [], errors: [{ code: 48, details: 'Not authorized' }] });
+        assertEq(await actions.updateApp(sysTarget, pkgUpdatePlan), {
+            ok: false,
+            cancelled: true,
+            message: 'Update cancelled',
+        }, 'package update polkit dismissal treated as cancelled');
+
+        // Flatpak: checkForUpdates + updateApp + verify
+        spawned.length = 0;
+        let flatUpdated = false;
+        mockRun = async argv => {
+            spawned.push(argv);
+            if (argv[0] === 'flatpak' && argv[1] === 'info')
+                return { ok: true, status: 0, stdout: '           Ref: app/org.example.FlatRef/x86_64/stable\n       Version: 1.0.0\n', stderr: '' };
+            if (argv[0] === 'flatpak' && argv[1] === 'remote-ls') {
+                return {
+                    ok: true,
+                    status: 0,
+                    stdout: flatUpdated ? '' : 'org.example.FlatRef/x86_64/stable\n',
+                    stderr: '',
+                };
+            }
+            if (argv[0] === 'flatpak' && argv[1] === 'update') {
+                flatUpdated = true;
+                return { ok: true, status: 0, stdout: '', stderr: '' };
+            }
+            return { ok: true, status: 0, stdout: '', stderr: '' };
+        };
+        const flatUpdCheck = await actions.checkForUpdates(flatRefTarget);
+        assertEq(flatUpdCheck.upToDate, false, 'flatpak update detected matching app/<id>/<arch>/<branch>');
+        assertEq(flatUpdCheck.currentVersion, '1.0.0', 'flatpak current version parsed');
+        assertEq(spawned[1], ['flatpak', 'remote-ls', '--updates', '--system', '--columns=ref'], 'flatpak remote-ls argv');
+
+        spawned.length = 0;
+        const flatUpdRun = await actions.updateApp(flatRefTarget, flatUpdCheck);
+        assertEq(flatUpdRun.ok, true, 'flatpak updateApp succeeds');
+        assertEq(spawned[0], ['flatpak', 'update', '-y', '--system', 'app/org.example.FlatRef/x86_64/stable'], 'flatpak update argv has no --noninteractive');
+        assertEq(spawned[1], ['flatpak', 'remote-ls', '--updates', '--system', '--columns=ref'], 'flatpak verify-after-update runs remote-ls');
+
+        const flatUpToDate = await actions.checkForUpdates(flatRefTarget);
+        assertEq(flatUpToDate.upToDate, true, 'flatpak upToDate after update');
+
+        // 12. insertExecArgs & duplicateLauncher & duplicate treated as plain launcher
+        assertEq(
+            actions.insertExecArgs('/usr/bin/app', '--profile "Work Dir"'),
+            "/usr/bin/app '--profile' 'Work Dir'",
+            'insertExecArgs without field codes'
+        );
+        assertEq(
+            actions.insertExecArgs('/usr/bin/app --flag "%F" %i %%', '--new-win'),
+            "/usr/bin/app --flag '--new-win' \"%F\" %i %%",
+            'insertExecArgs before field codes and ignores %%'
+        );
+        assertEq(
+            actions.insertExecArgs('/usr/bin/flatpak run --branch=stable org.example.FlatApp @@u %U @@', '--ozone=wayland'),
+            "/usr/bin/flatpak run --branch=stable org.example.FlatApp '--ozone=wayland' @@u %U @@",
+            'insertExecArgs before Flatpak @@u marker'
+        );
+
+        const dbusDesktop = GLib.build_filenamev([origDir, 'org.example.DbusApp.desktop']);
+        GLib.file_set_contents(dbusDesktop, [
+            '[Desktop Entry]',
+            'Type=Application',
+            'Name=DbusApp',
+            'Exec=/usr/bin/true --base %U',
+            'Icon=dbus-icon',
+            'DBusActivatable=true',
+        ].join('\n') + '\n');
+        const dbusApp = makeFakeApp(dbusDesktop, 'org.example.DbusApp.desktop');
+        const dup1 = actions.duplicateLauncher(dbusApp, 'DbusApp Work', '--profile "A B"');
+        assertEq(dup1.id, 'org.example.DbusApp-copy-1.desktop', 'first duplicate numbered -copy-1');
+        const dup2 = actions.duplicateLauncher(dbusApp, 'DbusApp Play', '');
+        assertEq(dup2.id, 'org.example.DbusApp-copy-2.desktop', 'second duplicate numbered -copy-2');
+
+        const dup1Kf = new GLib.KeyFile();
+        dup1Kf.load_from_file(dup1.path, GLib.KeyFileFlags.NONE);
+        assertEq(dup1Kf.get_string('Desktop Entry', 'Name'), 'DbusApp Work', 'duplicate Name updated');
+        assertEq(dup1Kf.get_string('Desktop Entry', 'Icon'), 'dbus-icon', 'duplicate Icon kept');
+        assertEq(dup1Kf.get_string('Desktop Entry', 'Exec'), "/usr/bin/true --base '--profile' 'A B' %U", 'duplicate Exec args inserted and quoted');
+        assert(!dup1Kf.get_keys('Desktop Entry')[0].includes('DBusActivatable'), 'duplicate removes DBusActivatable');
+        assertEq(dup1Kf.get_boolean('Desktop Entry', 'X-AppGridMenuPlus'), true, 'duplicate sets marker');
+        assertEq(dup1Kf.get_boolean('Desktop Entry', 'X-AppGridMenuPlus-Duplicate'), true, 'duplicate sets Duplicate marker');
+
+        const dup1App = makeFakeApp(dup1.path, dup1.id);
+        const dupTarget = actions.getUninstallTarget(dup1App);
+        assertEq(dupTarget.kind, 'launcher', 'duplicate classified as plain launcher');
+        assertEq(actions.getUpdateTarget(dup1App), null, 'duplicate hidden from Check for Updates');
+
+        // planRemoval on duplicate does NOT run package lookup on Exec binary
+        pkCalls.length = 0;
+        const dupPlan = await actions.planRemoval(dupTarget);
+        assertEq(dupPlan.kind, 'launcher', 'duplicate planRemoval stays launcher (never touches package)');
+        assertEq(pkCalls.length, 0, 'duplicate planRemoval never queries PackageKit');
+
+        // Rename & Change Icon and resetOverride/unhide do not delete the duplicate
+        actions.setOverride(dup1App, { Name: 'Renamed Copy', Icon: 'copy-icon', NoDisplay: true });
+        actions.unhide(dup1.path);
+        assert(GLib.file_test(dup1.path, GLib.FileTest.EXISTS), 'unhide keeps duplicate file');
+        actions.resetOverride(dup1App);
+        assert(GLib.file_test(dup1.path, GLib.FileTest.EXISTS), 'resetOverride keeps duplicate file');
+
+        // 13. setDefaultApp against temp XDG_CONFIG_HOME
+        const mimeDesktop = GLib.build_filenamev([origDir, 'org.example.MimeApp.desktop']);
+        GLib.file_set_contents(mimeDesktop, [
+            '[Desktop Entry]',
+            'Type=Application',
+            'Name=MimeApp',
+            'Exec=/usr/bin/true %f',
+            'MimeType=text/x-agmp-test;application/x-agmp-other;',
+        ].join('\n') + '\n');
+        const mimeApp = makeFakeApp(mimeDesktop, 'org.example.MimeApp.desktop');
+        assertEq(actions.getSupportedTypes(mimeApp), ['text/x-agmp-test', 'application/x-agmp-other'], 'getSupportedTypes');
+        assertEq(actions.setDefaultApp(mimeApp), 2, 'setDefaultApp sets 2 MIME types');
+        const mimeAppsContent = GLib.file_get_contents(GLib.build_filenamev([fakeConfig, 'mimeapps.list']))[1];
+        const mimeAppsStr = new TextDecoder().decode(mimeAppsContent);
+        assert(mimeAppsStr.includes('text/x-agmp-test=org.example.MimeApp.desktop'), 'mimeapps.list updated in temp XDG_CONFIG_HOME');
+
+        // 14. getJournalUnitPatterns
+        const dashApp = {
+            get_id: () => 'libreoffice-base.desktop',
+            get_name: () => 'LibreOffice Base',
+            app_info: sysApp.app_info,
+        };
+        assertEq(
+            actions.getJournalUnitPatterns(dashApp),
+            ['app-gnome-libreoffice\\x2dbase-*.scope', 'app-libreoffice\\x2dbase-*.scope'],
+            'getJournalUnitPatterns escapes dashes'
+        );
+        assertEq(
+            actions.getJournalUnitPatterns(flatApp),
+            [
+                'app-gnome-org.example.FlatApp-*.scope',
+                'app-org.example.FlatApp-*.scope',
+                'app-flatpak-org.example.FlatApp-*.scope',
+            ],
+            'getJournalUnitPatterns includes app-flatpak scope for Flatpaks'
+        );
     } finally {
         actions._setTestRunners(null, null);
     }

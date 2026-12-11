@@ -15,6 +15,7 @@ Gio._promisify(
 const GROUP = 'Desktop Entry';
 const MARKER_KEY = 'X-AppGridMenuPlus';
 const CUSTOMIZED_KEY = 'X-AppGridMenuPlus-Customized';
+const DUPLICATE_KEY = 'X-AppGridMenuPlus-Duplicate';
 const APP_FOLDERS_SCHEMA = 'org.gnome.desktop.app-folders';
 const APP_FOLDER_SCHEMA = 'org.gnome.desktop.app-folders.folder';
 const MEDIA_KEYS_SCHEMA = 'org.gnome.settings-daemon.plugins.media-keys';
@@ -148,6 +149,20 @@ function hasOurMarker(path) {
     }
 }
 
+function isDuplicateLauncher(path) {
+    if (!path || !GLib.file_test(path, GLib.FileTest.IS_REGULAR))
+        return false;
+    try {
+        return kfBool(loadKeyFile(path), DUPLICATE_KEY);
+    } catch {
+        return false;
+    }
+}
+
+function isOverrideMarker(path) {
+    return hasOurMarker(path) && !isDuplicateLauncher(path);
+}
+
 function findOriginalDesktop(id, excludePath = null) {
     const envDirs = (GLib.getenv('XDG_DATA_DIRS') || '').split(':').filter(Boolean);
     const dirs = [
@@ -206,8 +221,10 @@ const PK_PATH = '/org/freedesktop/PackageKit';
 const PK_IFACE = 'org.freedesktop.PackageKit';
 const PK_TX_IFACE = 'org.freedesktop.PackageKit.Transaction';
 const PK_FILTER_INSTALLED = 1 << 2;
+const PK_TX_FLAG_ONLY_TRUSTED = 1 << 1;
 const PK_TX_FLAG_SIMULATE = 1 << 2;
 const PK_INFO_REMOVING = 13;
+const PK_INFO_OBSOLETING = 15;
 const PK_EXIT_SUCCESS = 1;
 const PK_EXIT_CANCELLED = 3;
 const PK_EXIT_CANCELLED_PRIORITY = 9;
@@ -219,10 +236,16 @@ const PK_PLAN_TIMEOUT_MS = 120_000;
 const PK_STATUS_TEXT = {
     1: 'Waiting…',
     6: 'Removing packages…',
+    7: 'Refreshing package list…',
+    8: 'Downloading packages…',
+    9: 'Installing packages…',
+    10: 'Updating packages…',
     11: 'Cleaning up…',
     13: 'Resolving dependencies…',
+    14: 'Checking signatures…',
     18: 'Finished',
     19: 'Cancelling…',
+    27: 'Loading cache…',
     30: 'Waiting for lock…',
     31: 'Waiting for authorization…',
 };
@@ -444,7 +467,7 @@ export function resetOverride(app) {
         return false;
 
     const kf = loadKeyFile(targetPath);
-    if (kfBool(kf, MARKER_KEY)) {
+    if (kfBool(kf, MARKER_KEY) && !kfBool(kf, DUPLICATE_KEY)) {
         return Gio.File.new_for_path(targetPath).delete(null);
     }
 
@@ -498,7 +521,7 @@ export function unhide(path) {
         throw new Error(`Desktop file not found: ${path}`);
 
     const kf = loadKeyFile(path);
-    const ours = kfBool(kf, MARKER_KEY);
+    const ours = kfBool(kf, MARKER_KEY) && !kfBool(kf, DUPLICATE_KEY);
     let customized = kfBool(kf, CUSTOMIZED_KEY);
 
     if (ours && !customized) {
@@ -853,6 +876,144 @@ export function launchWithOptions(app, args = '', env = '') {
     return launcher.spawnv(argv);
 }
 
+export function insertExecArgs(rawExec, extraArgs = '') {
+    if (!rawExec || !extraArgs || !extraArgs.trim())
+        return rawExec || '';
+
+    const [ok, argv] = GLib.shell_parse_argv(extraArgs.trim());
+    if (!ok || argv.length === 0)
+        return rawExec;
+
+    const quoted = argv.map(arg => GLib.shell_quote(arg)).join(' ');
+    let insertAt = -1;
+    for (const re of [FIELD_CODE_RE, FLATPAK_MARKER_RE]) {
+        re.lastIndex = 0;
+        const m = re.exec(rawExec);
+        if (m && (insertAt === -1 || m.index < insertAt))
+            insertAt = m.index;
+    }
+
+    if (insertAt === -1)
+        return `${rawExec.trimEnd()} ${quoted}`;
+
+    const before = rawExec.slice(0, insertAt).trimEnd();
+    const after = rawExec.slice(insertAt).trimStart();
+    return before ? `${before} ${quoted} ${after}` : `${quoted} ${after}`;
+}
+
+export function duplicateLauncher(app, name, extraArgs = '') {
+    const id = appId(app);
+    const srcPath = appDesktopPath(app);
+    if (!srcPath || !GLib.file_test(srcPath, GLib.FileTest.EXISTS))
+        throw new Error(`Cannot locate source .desktop file for ${id}`);
+
+    const stem = id.replace(/\.desktop$/, '');
+    const dir = localAppsDir();
+    ensureDir(dir);
+
+    let n = 1;
+    let destId;
+    let destPath;
+    do {
+        destId = `${stem}-copy-${n++}.desktop`;
+        destPath = GLib.build_filenamev([dir, destId]);
+    } while (GLib.file_test(destPath, GLib.FileTest.EXISTS));
+
+    const kf = loadKeyFile(srcPath);
+    const newName = (name || '').trim() || `${app?.get_name?.() || stem} (2)`;
+    stripLocalizedKeys(kf, 'Name');
+    kf.set_string(GROUP, 'Name', newName);
+
+    if (extraArgs && extraArgs.trim()) {
+        const rawExec = kfString(kf, 'Exec');
+        if (!rawExec)
+            throw new Error(`App has no Exec command: ${id}`);
+        kf.set_string(GROUP, 'Exec', insertExecArgs(rawExec, extraArgs));
+    }
+
+    if (kfHasKey(kf, 'DBusActivatable'))
+        kf.remove_key(GROUP, 'DBusActivatable');
+    if (kfHasKey(kf, CUSTOMIZED_KEY))
+        kf.remove_key(GROUP, CUSTOMIZED_KEY);
+
+    kf.set_boolean(GROUP, MARKER_KEY, true);
+    kf.set_boolean(GROUP, DUPLICATE_KEY, true);
+    kf.save_to_file(destPath);
+    return { id: destId, name: newName, path: destPath };
+}
+
+export function getSupportedTypes(app) {
+    return [...new Set((app?.app_info?.get_supported_types?.() || []).filter(Boolean))];
+}
+
+export function describeMimeTypes(mimes, limit = 5) {
+    const shown = [];
+    const seen = new Set();
+    for (const mime of mimes || []) {
+        if (shown.length >= limit)
+            break;
+        let desc = '';
+        try {
+            desc = Gio.content_type_get_description(mime) || '';
+        } catch {
+            desc = '';
+        }
+        const label = desc || mime;
+        if (!seen.has(label)) {
+            seen.add(label);
+            shown.push(label);
+        }
+    }
+    return shown;
+}
+
+export function setDefaultApp(app) {
+    const info = app?.app_info;
+    if (!info)
+        throw new Error('App has no desktop entry');
+    const types = getSupportedTypes(app);
+    if (types.length === 0)
+        throw new Error('App does not support any file types');
+    for (const mime of types) {
+        if (!info.set_as_default_for_type(mime))
+            throw new Error(`Failed to set default for ${mime}`);
+    }
+    return types.length;
+}
+
+function escapeSystemdUnit(str) {
+    const bytes = new TextEncoder().encode(str || '');
+    let out = '';
+    for (const b of bytes) {
+        const ch = String.fromCharCode(b);
+        if ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+            ch === ':' || ch === '_' || ch === '.')
+            out += ch;
+        else
+            out += `\\x${b.toString(16).padStart(2, '0')}`;
+    }
+    return out;
+}
+
+export function getJournalUnitPatterns(app) {
+    const stem = appId(app).replace(/\.desktop$/, '');
+    const escaped = escapeSystemdUnit(stem);
+    const patterns = [
+        `app-gnome-${escaped}-*.scope`,
+        `app-${escaped}-*.scope`,
+    ];
+    if (isFlatpakApp(app))
+        patterns.push(`app-flatpak-${escapeSystemdUnit(flatpakId(app))}-*.scope`);
+    return [...new Set(patterns)];
+}
+
+export function showLogs(app) {
+    const argv = ['journalctl', '--user', '-f', '-n', '200', '-o', 'short-iso'];
+    for (const pat of getJournalUnitPatterns(app))
+        argv.push('--user-unit', pat);
+    spawnArgvInTerminal(argv);
+}
+
 // Drivers, kernels and core desktop plumbing. An app's settings tool can drag
 // its driver out with it: removing nvidia-settings removes the NVIDIA driver.
 const HARD_BLOCK_RE = /^linux-(image|modules|headers)-|(^|-)driver(-|$)|^firmware-|^(xwayland|pipewire|wireplumber|dbus|gvfs|gnome-control-center|gnome-keyring)$/;
@@ -920,9 +1081,9 @@ function formatPkError(errOrMsg) {
     return msg;
 }
 
-function formatDepError(details) {
+function formatDepError(details, fallback = 'Failed to simulate package removal') {
     if (!details)
-        return 'Failed to simulate package removal';
+        return fallback;
     const deps = [];
     const re = /^\s*([^\s:]+)\s*:\s*(?:Pre)?Depends:\s*(\S+)/gm;
     for (let m; (m = re.exec(details)) !== null;) {
@@ -932,7 +1093,7 @@ function formatDepError(details) {
     }
     if (deps.length > 0)
         return `Can't remove this: ${deps.join('; ')}.`;
-    return nonEmptyLines(details)[0] || 'Failed to simulate package removal';
+    return nonEmptyLines(details)[0] || fallback;
 }
 
 function formatPkgId(packageId) {
@@ -1317,7 +1478,7 @@ async function buildPackagePlan(pkgId, verifyPath, extraNotes = []) {
     });
 }
 
-export function getUninstallTarget(app) {
+function classifyTarget(app, { allowProtected = false } = {}) {
     const id = app?.get_id?.() || app?.app_info?.get_id?.() || null;
     if (!id)
         return { kind: 'unknown', label: 'Uninstall', id: null, path: null };
@@ -1325,14 +1486,15 @@ export function getUninstallTarget(app) {
     const normId = id.replace(/\.desktop$/, '');
     const name = app?.get_name?.() || normId;
     const rawPath = appDesktopPath(app);
-    const isMarker = hasOurMarker(rawPath);
+    const isDup = isDuplicateLauncher(rawPath);
+    const isMarker = !isDup && hasOurMarker(rawPath);
     const localPrefix = `${localAppsDir()}/`;
     const isLocal = Boolean(rawPath?.startsWith(localPrefix));
-    const origPath = (isMarker || isLocal) ? findOriginalDesktop(id, rawPath) : null;
+    const origPath = (!isDup && (isMarker || isLocal)) ? findOriginalDesktop(id, rawPath) : null;
     const detectPath = isMarker ? origPath : (origPath || rawPath);
-    const shadowPath = (!isMarker && isLocal && origPath) ? rawPath : null;
+    const shadowPath = (!isMarker && !isDup && isLocal && origPath) ? rawPath : null;
 
-    if (PROTECTED_APP_IDS.has(normId)) {
+    if (!allowProtected && PROTECTED_APP_IDS.has(normId)) {
         return {
             kind: 'protected',
             label: 'Uninstall (System App)',
@@ -1362,7 +1524,7 @@ export function getUninstallTarget(app) {
         const snapName = detectPath.match(/\/snap\/([^/]+)\//)?.[1] ||
             (detectPath.startsWith('/var/lib/snapd/') ? normId.split('_')[0] : null);
         if (snapName) {
-            if (isBlockedPkg(snapName)) {
+            if (!allowProtected && isBlockedPkg(snapName)) {
                 return {
                     kind: 'protected',
                     label: 'Uninstall (System App)',
@@ -1406,6 +1568,25 @@ export function getUninstallTarget(app) {
     return { kind: 'unknown', label: 'Uninstall', id: null, path: null };
 }
 
+export function getUninstallTarget(app) {
+    return classifyTarget(app, { allowProtected: false });
+}
+
+export function getUpdateTarget(app) {
+    const target = classifyTarget(app, { allowProtected: true });
+    return (target.kind === 'package' || target.kind === 'flatpak') ? target : null;
+}
+
+async function findPackageOwner(desktopPath) {
+    let owner = await searchFilesOwner(desktopPath);
+    if (!owner) {
+        const execInfo = resolveExecInfo(desktopPath);
+        if (execInfo?.binPath && !execInfo.isWebApp && !execInfo.isInterpreter && !isUnderHome(execInfo.binPath))
+            owner = await searchFilesOwner(execInfo.binPath);
+    }
+    return owner;
+}
+
 export async function planRemoval(target) {
     if (!target || target.kind === 'protected' || target.kind === 'unknown') {
         return makePlan(target?.kind || 'unknown', {
@@ -1439,6 +1620,13 @@ export async function planRemoval(target) {
         if (target.kind === 'launcher') {
             if (!target.path)
                 return makePlan('launcher', { error: 'No launcher path' });
+
+            if (isDuplicateLauncher(target.path)) {
+                return makePlan('launcher', {
+                    packages: [target.path],
+                    notes: [`Launcher: ${target.path}`],
+                });
+            }
 
             const execInfo = resolveExecInfo(target.path);
 
@@ -1498,15 +1686,8 @@ export async function planRemoval(target) {
         if (target.kind !== 'package' || !target.path)
             return makePlan('unknown', { error: 'No desktop file path' });
 
-        // 4. Check desktop path and realpath
-        let owner = await searchFilesOwner(target.path);
-
-        // 5. Fallback to Exec binary owner before declaring unowned
-        if (!owner) {
-            const execInfo = resolveExecInfo(target.path);
-            if (execInfo?.binPath && !execInfo.isWebApp && !execInfo.isInterpreter && !isUnderHome(execInfo.binPath))
-                owner = await searchFilesOwner(execInfo.binPath);
-        }
+        // 4-5. Check desktop path (and realpath), falling back to Exec binary owner
+        const owner = await findPackageOwner(target.path);
 
         if (!owner) {
             return makePlan('package', {
@@ -1578,6 +1759,23 @@ function trashIfExists(path) {
             // Best-effort cleanup of local shadow/launcher file.
         }
     }
+}
+
+function pkTxErrorResult(res, cancelMsg) {
+    const err = res.errors?.[0];
+    if (
+        res.exit === PK_EXIT_CANCELLED ||
+        res.exit === PK_EXIT_CANCELLED_PRIORITY ||
+        err?.code === PK_ERROR_NOT_AUTHORIZED ||
+        err?.code === PK_ERROR_TRANSACTION_CANCELLED
+    )
+        return { ok: false, cancelled: true, message: cancelMsg };
+
+    return {
+        ok: false,
+        cancelled: false,
+        message: err?.details ? formatPkError(err.details) : `PackageKit exited with code ${res.exit}`,
+    };
 }
 
 export async function removeApp(target, plan, onProgress) {
@@ -1708,20 +1906,7 @@ export async function removeApp(target, plan, onProgress) {
                 return { ok: true, cancelled: false, message: 'Application uninstalled' };
             }
 
-            const err = res.errors?.[0];
-            if (
-                res.exit === PK_EXIT_CANCELLED ||
-                res.exit === PK_EXIT_CANCELLED_PRIORITY ||
-                err?.code === PK_ERROR_NOT_AUTHORIZED ||
-                err?.code === PK_ERROR_TRANSACTION_CANCELLED
-            )
-                return { ok: false, cancelled: true, message: 'Uninstall cancelled' };
-
-            return {
-                ok: false,
-                cancelled: false,
-                message: err?.details ? formatPkError(err.details) : `PackageKit exited with code ${res.exit}`,
-            };
+            return pkTxErrorResult(res, 'Uninstall cancelled');
         }
 
         return { ok: false, cancelled: false, message: `Unsupported target kind: ${kind}` };
@@ -1729,6 +1914,279 @@ export async function removeApp(target, plan, onProgress) {
         const msg = formatPkError(e);
         if (/RefusedByPolicy|NotAuthorized/i.test(msg))
             return { ok: false, cancelled: true, message: 'Uninstall cancelled' };
+        return { ok: false, cancelled: false, message: msg };
+    }
+}
+
+function normalizeFlatpakRef(ref) {
+    return (ref || '').trim().replace(/^(?:app|runtime)\//, '');
+}
+
+function flatpakRefInUpdates(stdout, ref, id) {
+    const norm = normalizeFlatpakRef(ref);
+    const bareId = (id || norm.split('/')[0] || '').trim();
+    const matchExact = norm.includes('/');
+    for (const line of nonEmptyLines(stdout)) {
+        const lineNorm = normalizeFlatpakRef(line.split(/\s+/)[0]);
+        if (matchExact ? lineNorm === norm : lineNorm.split('/')[0] === bareId)
+            return true;
+    }
+    return false;
+}
+
+function matchPackageUpdate(packages, pkgId) {
+    const [pkgName = '', , pkgArch = ''] = (pkgId || '').split(';');
+    const pkgBase = pkgName.split(':')[0];
+    let fallback = null;
+    for (const p of packages || []) {
+        const [name = '', , arch = ''] = (p.packageId || '').split(';');
+        if (name === pkgName && (!pkgArch || !arch || arch === pkgArch))
+            return p;
+        if (!fallback && name.split(':')[0] === pkgBase)
+            fallback = p;
+    }
+    return fallback;
+}
+
+export async function checkForUpdates(target) {
+    if (!target || (target.kind !== 'package' && target.kind !== 'flatpak'))
+        return { kind: target?.kind || 'unknown', error: 'Updates are only supported for system packages and Flatpaks.' };
+
+    if (target.kind === 'flatpak') {
+        if (!target.id)
+            return { kind: 'flatpak', error: 'No Flatpak ID' };
+        const scopeFlag = target.isUser ? '--user' : '--system';
+        let ref = target.ref || target.id;
+        let currentVersion = null;
+
+        const info = await runAsync(['flatpak', 'info', scopeFlag, ref]);
+        if (info.ok) {
+            const verMatch = info.stdout.match(/^\s*Version:\s*(.+)$/m);
+            if (verMatch)
+                currentVersion = verMatch[1].trim();
+            const refMatch = info.stdout.match(/^\s*Ref:\s*(.+)$/m);
+            if (refMatch && !ref.includes('/'))
+                ref = refMatch[1].trim();
+        }
+
+        const updates = await runAsync(['flatpak', 'remote-ls', '--updates', scopeFlag, '--columns=ref']);
+        if (!updates.ok) {
+            return {
+                kind: 'flatpak',
+                error: lastNonEmptyLine(updates.stderr) || lastNonEmptyLine(updates.stdout) || 'Failed to check Flatpak updates.',
+            };
+        }
+
+        const hasUpdate = flatpakRefInUpdates(updates.stdout, ref, target.id);
+        return {
+            kind: 'flatpak',
+            upToDate: !hasUpdate,
+            ref,
+            currentVersion,
+            notes: [],
+        };
+    }
+
+    if (!target.path)
+        return { kind: 'package', error: 'No desktop file path' };
+
+    try {
+        const owner = await findPackageOwner(target.path);
+        if (!owner) {
+            return {
+                kind: 'package',
+                error: `This app wasn't installed by a package manager, so updates can't be checked from here. Launcher: ${target.path}`,
+            };
+        }
+
+        const [pkgName = '', currentVersion = ''] = owner.pkgId.split(';');
+        const notes = [];
+
+        try {
+            const refreshRes = await runPkTx(
+                'RefreshCache',
+                new GLib.Variant('(b)', [false]),
+                { timeoutMs: PK_PLAN_TIMEOUT_MS }
+            );
+            if (refreshRes.exit !== PK_EXIT_SUCCESS || refreshRes.errors?.length > 0) {
+                const reason = refreshRes.errors?.[0]?.details;
+                notes.push(reason
+                    ? `Couldn't refresh package cache (${lastNonEmptyLine(reason)}); showing cached info.`
+                    : "Couldn't refresh package cache; showing cached info.");
+            }
+        } catch (e) {
+            const msg = formatPkError(e);
+            if (/ServiceUnknown|NameHasNoOwner/i.test(msg)) {
+                return {
+                    kind: 'package',
+                    error: "PackageKit isn't available, so system package updates can't be checked from here.",
+                };
+            }
+            notes.push("Couldn't refresh package cache; showing cached info.");
+        }
+
+        const updatesRes = await runPkTx(
+            'GetUpdates',
+            new GLib.Variant('(t)', [0]),
+            { timeoutMs: PK_PLAN_TIMEOUT_MS }
+        );
+        if (updatesRes.exit !== PK_EXIT_SUCCESS || updatesRes.errors?.length > 0) {
+            return {
+                kind: 'package',
+                error: updatesRes.errors?.[0]?.details || 'Failed to check for updates.',
+            };
+        }
+
+        const match = matchPackageUpdate(updatesRes.packages, owner.pkgId);
+        if (!match) {
+            return {
+                kind: 'package',
+                upToDate: true,
+                packageName: pkgName,
+                currentVersion,
+                verifyPath: owner.matchedPath,
+                notes,
+            };
+        }
+
+        const newId = match.packageId;
+        const [, newVersion = ''] = newId.split(';');
+        const simRes = await runPkTx(
+            'UpdatePackages',
+            new GLib.Variant('(tas)', [PK_TX_FLAG_SIMULATE, [newId]]),
+            { timeoutMs: PK_PLAN_TIMEOUT_MS }
+        );
+        if (simRes.exit !== PK_EXIT_SUCCESS || simRes.errors?.length > 0) {
+            return {
+                kind: 'package',
+                error: formatDepError(simRes.errors?.[0]?.details, 'Failed to simulate package update'),
+            };
+        }
+
+        const primaryBase = pkgName.split(':')[0];
+        const extraPkgs = [];
+        const removedPkgs = [];
+        const seen = new Set([primaryBase]);
+        for (const p of simRes.packages || []) {
+            const [pName = '', pVer = ''] = (p.packageId || '').split(';');
+            const pBase = pName.split(':')[0];
+            if (!pBase || seen.has(pBase))
+                continue;
+            seen.add(pBase);
+            const label = pVer ? `${pName} ${pVer}` : pName;
+            if (p.info === PK_INFO_REMOVING || p.info === PK_INFO_OBSOLETING)
+                removedPkgs.push(label);
+            else
+                extraPkgs.push(label);
+        }
+
+        if (extraPkgs.length > 0)
+            notes.push(`Also updates/installs: ${extraPkgs.join(', ')}.`);
+        if (removedPkgs.length > 0)
+            notes.push(`Also removes: ${removedPkgs.join(', ')}.`);
+
+        return {
+            kind: 'package',
+            upToDate: false,
+            packageName: pkgName,
+            currentVersion,
+            newVersion,
+            newId,
+            verifyPath: owner.matchedPath,
+            extraPackages: extraPkgs,
+            notes,
+        };
+    } catch (e) {
+        const msg = formatPkError(e);
+        if (/ServiceUnknown|NameHasNoOwner/i.test(e?.message || '')) {
+            return {
+                kind: 'package',
+                error: "PackageKit isn't available, so system package updates can't be checked from here.",
+            };
+        }
+        return { kind: 'package', error: msg };
+    }
+}
+
+export async function updateApp(target, plan, onProgress) {
+    const kind = plan?.kind || target?.kind;
+    if (!target || (kind !== 'package' && kind !== 'flatpak'))
+        return { ok: false, cancelled: false, message: 'No update target' };
+
+    const appName = target.name || target.id || 'the app';
+
+    try {
+        if (kind === 'flatpak') {
+            const ref = plan?.ref || target.ref || target.id;
+            if (!ref)
+                return { ok: false, cancelled: false, message: 'No Flatpak ref' };
+            const scopeFlag = target.isUser ? '--user' : '--system';
+            onProgress?.(null, 'Updating Flatpak…');
+            const res = await runAsync(['flatpak', 'update', '-y', scopeFlag, ref]);
+            if (!res.ok) {
+                const msg = lastNonEmptyLine(res.stderr) || lastNonEmptyLine(res.stdout) || `Exit status ${res.status}`;
+                if (/not allowed for user|NotAuthorized|RefusedByPolicy|dismissed|cancelled|canceled/i.test(msg))
+                    return { ok: false, cancelled: true, message: 'Update cancelled' };
+                return { ok: false, cancelled: false, message: msg };
+            }
+
+            const verify = await runAsync(['flatpak', 'remote-ls', '--updates', scopeFlag, '--columns=ref']);
+            if (verify.ok && flatpakRefInUpdates(verify.stdout, ref, target.id)) {
+                return {
+                    ok: false,
+                    cancelled: false,
+                    message: `The update finished, but ${appName} still has an update listed.`,
+                };
+            }
+            return { ok: true, cancelled: false, message: `${appName} updated.` };
+        }
+
+        const newId = plan?.newId;
+        if (!newId)
+            return { ok: false, cancelled: false, message: 'No update package ID' };
+
+        onProgress?.(null, 'Waiting for authorization…');
+        const res = await runPkTx(
+            'UpdatePackages',
+            new GLib.Variant('(tas)', [PK_TX_FLAG_ONLY_TRUSTED, [newId]]),
+            { onProgress }
+        );
+        if (res.exit !== PK_EXIT_SUCCESS)
+            return pkTxErrorResult(res, 'Update cancelled');
+
+        let verifiedVersion = plan.newVersion || '';
+        const verifyPath = plan.verifyPath || target.path;
+        if (verifyPath) {
+            try {
+                const nowId = await searchFilesOnce(verifyPath);
+                if (nowId) {
+                    const nowVer = nowId.split(';')[1] || '';
+                    if (plan.currentVersion && nowVer === plan.currentVersion && plan.newVersion !== plan.currentVersion) {
+                        return {
+                            ok: false,
+                            cancelled: false,
+                            message: `The update finished, but ${appName} is still at version ${nowVer}.`,
+                        };
+                    }
+                    if (nowVer)
+                        verifiedVersion = nowVer;
+                }
+            } catch {
+                // Ignore verification lookup errors if UpdatePackages succeeded.
+            }
+        }
+
+        return {
+            ok: true,
+            cancelled: false,
+            message: verifiedVersion
+                ? `${appName} updated to ${verifiedVersion}.`
+                : `${appName} updated.`,
+        };
+    } catch (e) {
+        const msg = formatPkError(e);
+        if (/RefusedByPolicy|NotAuthorized/i.test(msg))
+            return { ok: false, cancelled: true, message: 'Update cancelled' };
         return { ok: false, cancelled: false, message: msg };
     }
 }
@@ -1752,7 +2210,7 @@ export async function getProperties(app) {
     const name = app?.get_name?.() || id;
     const source = getSource(app);
     const path = appDesktopPath(app) || '—';
-    const detectPath = path !== '—' && hasOurMarker(path) ? findOriginalDesktop(id) || path : path;
+    const detectPath = path !== '—' && isOverrideMarker(path) ? findOriginalDesktop(id) || path : path;
     const cmd = getCleanCommand(app) || '—';
     const categories = app?.app_info?.get_categories?.()?.split(';').filter(Boolean).join(', ') || '—';
 
@@ -1768,7 +2226,7 @@ export async function getProperties(app) {
             if (m)
                 version = m[1].trim();
         }
-    } else if ((source === 'system' || hasOurMarker(path)) && detectPath !== '—') {
+    } else if ((source === 'system' || isOverrideMarker(path)) && detectPath !== '—') {
         const dpkg = await runAsync(['dpkg', '-S', detectPath]);
         if (dpkg.ok) {
             const firstLine = dpkg.stdout.trim().split('\n')[0] || '';
