@@ -1,6 +1,6 @@
 # App Grid Menu Plus
 
-A GNOME Shell extension that gives the right-click menu on app icons the kind of options KDE Plasma has. Stock GNOME offers New Window, Pin to Dash, App Details and Quit. This adds about twenty more, from launching on a specific workspace to an Uninstall that shows exactly what it will remove.
+A GNOME Shell extension that gives the right-click menu on app icons the kind of options KDE Plasma has. Stock GNOME offers New Window, Pin to Dash, App Details and Quit. This adds about twenty-five more, from launching on a specific workspace to an Uninstall that shows exactly what it will remove.
 
 It works on GNOME Shell 47 to 51. The Dash uses the same menu as the App Grid, so everything shows up there too, and you can switch each item off in the settings.
 
@@ -12,6 +12,7 @@ It works on GNOME Shell 47 to 51. The Dash uses the same menu as the App Grid, s
 - Launch on Workspace opens a new window on any workspace, or on a fresh one.
 - Launch with Options asks for extra command-line arguments and `KEY=VALUE` environment variables first.
 - Run in Terminal starts the app in a terminal so you can read its output. The terminal waits for Enter before closing.
+- Show Logs opens a terminal that follows the app's log output from the system journal. It's handy when an app crashes on launch and shows nothing on screen.
 
 ### Windows
 
@@ -24,12 +25,18 @@ When the app has open windows, a Windows submenu can minimize or restore all of 
 - Hide from App Grid hides the icon. The extension settings list hidden apps so you can bring them back.
 - Add to Desktop copies the launcher to your Desktop folder and marks it trusted.
 - Launch at Login toggles autostart.
+- Set as Default App makes the app the default for every file type it can open. A confirm dialog lists the types first.
+- Duplicate Launcher creates a second launcher with its own name and extra arguments, such as a browser with a different profile. Uninstall on the copy only removes the copy.
 
 ### Folders and app files
 
 - Move to Folder puts the app in an App Grid folder, makes a new folder for it, or takes it out of one.
 - Edit Application opens the `.desktop` file in your text editor, shows it in Files, and copies the app ID or launch command. It also opens the app's data folder and clears its cache by moving it to Trash.
 - Properties shows the app's name, ID, where it came from (system package, Flatpak, Snap or local), package name, version, launch command and categories.
+
+### Updates
+
+Check for Updates looks for a newer version of just this app, through PackageKit for system packages or Flatpak for Flatpaks. If there is one, it shows the old and new versions and installs the update in the same progress dialog Uninstall uses. It works for core apps too, since updating them is safe.
 
 ### Uninstall
 
@@ -53,9 +60,9 @@ Some removals are refused outright, with the reason shown in the dialog:
 
 It never runs autoremove. Package removal goes through GNOME's normal password prompt, and if you dismiss that prompt you land back on the confirm step.
 
-### Force Quit
+### Restart and Force Quit
 
-When the app is running, Force Quit kills its processes after you confirm.
+These two only show while the app is running. Restart asks the app to quit and opens it again once it has closed. If the app is still open after 10 seconds (usually because of an unsaved-changes prompt), Restart leaves it alone and tells you. Force Quit kills the app's processes after you confirm.
 
 ## Install
 
