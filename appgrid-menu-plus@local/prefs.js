@@ -11,6 +11,7 @@ const GROUPS = [
         ['launch-on-workspace', 'Launch on Workspace'],
         ['launch-with-options', 'Launch with Options'],
         ['run-in-terminal', 'Run in Terminal'],
+        ['show-logs', 'Show Logs'],
     ]],
     ['Windows', [
         ['windows-submenu', 'Windows submenu'],
@@ -21,6 +22,8 @@ const GROUPS = [
         ['hide-from-grid', 'Hide from App Grid'],
         ['add-to-desktop', 'Add to Desktop'],
         ['launch-at-login', 'Launch at Login'],
+        ['set-default-app', 'Set as Default App'],
+        ['duplicate-launcher', 'Duplicate Launcher'],
     ]],
     ['Folders', [
         ['move-to-folder', 'Move to Folder'],
@@ -32,7 +35,9 @@ const GROUPS = [
     ]],
     ['App', [
         ['properties', 'Properties'],
+        ['check-updates', 'Check for Updates'],
         ['uninstall', 'Uninstall'],
+        ['restart-app', 'Restart'],
     ]],
     ['Danger', [
         ['force-quit', 'Force Quit'],

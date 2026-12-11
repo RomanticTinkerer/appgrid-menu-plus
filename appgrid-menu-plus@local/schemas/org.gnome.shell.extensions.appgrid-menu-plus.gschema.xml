@@ -17,6 +17,10 @@
       <default>true</default>
       <summary>Show Run in Terminal item</summary>
     </key>
+    <key name="show-logs" type="b">
+      <default>true</default>
+      <summary>Show Show Logs item</summary>
+    </key>
     <key name="windows-submenu" type="b">
       <default>true</default>
       <summary>Show Windows submenu</summary>
@@ -41,6 +45,14 @@
       <default>true</default>
       <summary>Show Launch at Login switch</summary>
     </key>
+    <key name="set-default-app" type="b">
+      <default>true</default>
+      <summary>Show Set as Default App item</summary>
+    </key>
+    <key name="duplicate-launcher" type="b">
+      <default>true</default>
+      <summary>Show Duplicate Launcher item</summary>
+    </key>
     <key name="move-to-folder" type="b">
       <default>true</default>
       <summary>Show Move to Folder submenu</summary>
@@ -61,9 +73,17 @@
       <default>true</default>
       <summary>Show Properties item</summary>
     </key>
+    <key name="check-updates" type="b">
+      <default>true</default>
+      <summary>Show Check for Updates item</summary>
+    </key>
     <key name="uninstall" type="b">
       <default>true</default>
       <summary>Show Uninstall item</summary>
+    </key>
+    <key name="restart-app" type="b">
+      <default>true</default>
+      <summary>Show Restart item</summary>
     </key>
     <key name="force-quit" type="b">
       <default>true</default>
